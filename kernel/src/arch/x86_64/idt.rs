@@ -1,6 +1,7 @@
 //! IDT: exceptions, hardware IRQ 0 (0x20), syscall `int 0x80`.
 use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::{PrivilegeLevel, VirtAddr};
 
 use crate::arch::x86_64::pic;
 use crate::syscall;
@@ -19,7 +20,11 @@ pub unsafe fn init() {
     idt.breakpoint.set_handler_fn(breakpoint_handler);
 
     idt[0x20].set_handler_fn(timer_irq_handler);
-    idt[0x80].set_handler_fn(syscall_int_handler);
+    unsafe {
+        idt[0x80]
+            .set_handler_addr(VirtAddr::new(syscall::syscall_80_entry as *const () as u64))
+            .set_privilege_level(PrivilegeLevel::Ring3);
+    }
 
     idt.load();
 }
@@ -80,6 +85,3 @@ extern "x86-interrupt" fn timer_irq_handler(_frame: InterruptStackFrame) {
     pic::end_of_interrupt(0);
 }
 
-extern "x86-interrupt" fn syscall_int_handler(_frame: InterruptStackFrame) {
-    syscall::dispatch();
-}

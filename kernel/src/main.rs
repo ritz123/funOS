@@ -21,8 +21,11 @@ mod task;
 mod timer;
 mod user;
 
-/// Set `true` to run the ring-3 `user_entry` demo instead of cooperative tasks (never returns).
+/// Legacy single-user ring-3 smoke test (`user_entry` prints `U`).
 const RUN_USER_DEMO: bool = false;
+
+/// Phase 3: two ring-3 tasks (init + ping) exchange IPC via syscalls (`int 0x80`).
+const RUN_PHASE3_USERS: bool = true;
 
 global_asm!(include_str!("arch/x86_64/boot.S"), options(att_syntax));
 
@@ -111,7 +114,13 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> ! {
         user_demo();
     }
 
-    /* Cooperative tasks + IPC */
+    if RUN_PHASE3_USERS {
+        unsafe {
+            syscall::start_phase3_multitask();
+        }
+    }
+
+    /* Cooperative kernel tasks + IPC (ring 0) */
     ipc::send(
         0,
         Message {

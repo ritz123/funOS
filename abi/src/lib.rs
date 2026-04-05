@@ -9,7 +9,10 @@ pub const SYSCALL_YIELD: u64 = 1;
 pub const SYSCALL_SEND: u64 = 2;
 pub const SYSCALL_RECV: u64 = 3;
 pub const SYSCALL_EXIT: u64 = 4;
+/// Reserved for future IRQ acknowledgment from user drivers.
 pub const SYSCALL_IRQ_ACK: u64 = 5;
+/// Yield CPU to the other ring-3 task (Phase 3 cooperative user multitask).
+pub const SYSCALL_YIELD_PEER: u64 = 6;
 
 /// Fixed-size message for early IPC.
 pub const MSG_CAP: usize = 8;

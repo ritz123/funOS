@@ -288,35 +288,36 @@ Single static **`InterruptDescriptorTable`**, initialized through **`addr_of_mut
 ## 16. IPC (`ipc/mod.rs`)
 
 - **Eight mailboxes** (`PORTS = 8`): **`Mutex<[Option<Message>; PORTS]>`**.
-- **`send`:** If port in range, stores **`Some(msg)`** (overwrites previous).
-- **`recv`:** Spins: if empty, **`task::yield_coop()`**; else **`take()`** the message.
+- **`recv_try(port)`:** Non-blocking **`take()`** if a message is present.
+- **`send`:** If port in range, stores **`Some(msg)`** (overwrites previous), then **`syscall::notify_after_send(port)`** so a ring-3 task blocked in **`SYSCALL_RECV`** can be woken (see §17).
+- **`recv`:** Spins: if empty, **`task::yield_coop()`**; else **`take()`** the message (kernel-thread path).
 
-This is **in-process kernel threading only** — no cross-address-space or capability model yet.
+No capability model yet; all tasks share the same mailboxes.
 
 ---
 
-## 17. Syscalls (`syscall.rs`)
+## 17. Syscalls (`syscall/mod.rs`, `syscall/raw.rs`, `syscall_asm.S`)
 
 **Invocation convention (software interrupt):**
 
-- **`int 0x80`** → IDT vector **0x80**.
-- **`dispatch`** reads **`rax, rdi, rsi, rdx`** via inline asm as the syscall number and three arguments (matches common ad-hoc Linux-era numbering style, but numbers are **defined in `abi`**).
+- **`int 0x80`** → IDT vector **0x80**, **DPL = Ring 3** so user code may invoke it.
+- Entry in **`syscall_asm.S`**: saves **15 GPRs** + **`rip`/`cs`/`rflags`/`rsp`/`ss`** into a **`SyscallFullFrame`**, calls **`handle_syscall_from_asm`**, restores, **`iretq`**.
 
 | `abi` constant | Number | Effect (summary) |
 |----------------|--------|------------------|
 | `SYSCALL_WRITE` | 0 | Print **one** `char` from RDI (as byte). |
-| `SYSCALL_YIELD` | 1 | Cooperative yield via **`scheduler_mut().yield_coop()`** under **interrupts disabled**. |
+| `SYSCALL_YIELD` | 1 | Cooperative yield via **`scheduler_mut().yield_coop()`** (kernel threads). |
 | `SYSCALL_SEND` | 2 | `ipc::send(port, Message{a:rsi,b:rdx,...})`. |
-| `SYSCALL_RECV` | 3 | `ipc::recv(port)`; logs result (does not return values in registers in this stub). |
-| `SYSCALL_EXIT` | 4 | `hlt` loop. |
-| Unknown | — | Log unknown number. |
+| `SYSCALL_RECV` | 3 | **RDI** = port, **RSI** = pointer to user **`Message`** buffer (must be **`user_ipc_scratch`** or **`+4096`** for the current peer). Returns **`rax = 1`** on success; if empty, records **`RECV_WAIT`**, **`swap_peers`** to the other user, **`iretq`** into peer. **`send`** may complete **`recv_try`** and set **`PENDING_RUN`**; next **`SYSCALL_YIELD_PEER`** resumes the waiter with **`rax = 1`**. |
+| `SYSCALL_EXIT` | 4 | Log and **`hlt`** loop. |
+| `SYSCALL_IRQ_ACK` | 5 | Stub **`rax = 0`**. |
+| `SYSCALL_YIELD_PEER` | 6 | If a peer was woken by IPC, **`apply_pending_user`**; else **`swap_peers`** (cooperative handoff between the two ring-3 tasks). |
 
-**`enter_user_mode(rip, rsp)`:**
+**Phase 3:** **`start_phase3_multitask`** seeds **`USER_SAVE[0/1]`** with synthetic frames for **`user_phase3_init`** / **`user_phase3_ping`** ([`user_phase3.S`](../kernel/src/arch/x86_64/user_phase3.S)), seeds port **0**, then **`iretq`** into init. Toggle **`RUN_PHASE3_USERS`** in **`main.rs`**.
 
-Builds an **`iretq` frame** on the current kernel stack: **SS, RSP, RFLAGS, CS, RIP**.
+**`enter_user_mode(rip, rsp)`** ([`syscall/mod.rs`](../kernel/src/syscall/mod.rs)):
 
-- **CS/RIP** from **`gdt::user_*_selector()`** and argument.
-- **`RFLAGS = 0x2`** (reserved bit 1 set; **IF = 0** so hardware IRQs stay off during this minimal user demo unless you change this).
+Builds an **`iretq` frame** on the current kernel stack: **SS, RSP, RFLAGS, CS, RIP** (legacy single-user demo in **`user.rs`**).
 
 ---
 
@@ -338,15 +339,11 @@ Builds an **`iretq` frame** on the current kernel stack: **SS, RSP, RFLAGS, CS, 
 
 ---
 
-## 19. User snippet (`user.rs`)
+## 19. User snippets (`user.rs`, `user_phase3.S`)
 
-**`global_asm!`** (Intel-style default in Rust inline asm string):
+**`user.rs`:** **`global_asm!`** — **`user_entry`**: syscall **write** **`'U'`**, then **`pause`** loop. **`user_demo`** in **`main.rs`** + **`RUN_USER_DEMO`**.
 
-- Section **`.text.user`**, symbol **`user_entry`**.
-- **`mov rdi, 85`**, **`xor rax, rax`**, **`int 0x80`** — syscall 0 with argument 85 → prints **`'U'`** (ASCII 85).
-- Then **`pause` loop** forever.
-
-Declared **`extern "C" { fn user_entry() -> ! }`** for linking. **`user_demo`** in `main.rs` computes **one-past-end** of **`USER_STACK`** via **`addr_of!`** and calls **`enter_user_mode`**.
+**`user_phase3.S`:** Two ring-3 entry points — **init** prints **`I`**, **ping** prints **`P`**, IPC ping-pong on ports **0/1** with **`SYSCALL_YIELD_PEER`** between peers. Linked via **`global_asm!`** in **`syscall/raw.rs`**.
 
 ---
 
@@ -373,6 +370,9 @@ cargo test -p abi
 
 # Phase 2: above + nm kernel_image_end
 ./scripts/phase2-test.sh
+
+# Phase 3: phase 2 + build user_lib for x86_64-unknown-none
+./scripts/phase3-test.sh
 ```
 
 ---
@@ -404,7 +404,7 @@ Whether the guest actually executes this Multiboot2 ELF and reaches **`kernel_ma
        ├── GDT/TSS → selectors for user/iretq
        ├── IDT → exceptions, 0x20 timer, 0x80 syscall
        ├── PIC + PIT → IRQ0 → TIMER_TICKS
-       └── tasks ↔ ipc ↔ yield ↔ (optional) ring 3 → int 0x80 → dispatch
+       └── tasks ↔ ipc ↔ yield; Phase 3: two ring-3 peers → int 0x80 → raw frame handler + peer switch
 ```
 
 ---

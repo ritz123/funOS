@@ -19,8 +19,9 @@ Output: `target/x86_64-unknown-none/debug/kernel` (ELF with Multiboot2 header).
 
 ```bash
 ./scripts/phase2-test.sh   # kernel build + abi tests + ELF + kernel_image_end symbol
+./scripts/phase3-test.sh   # phase2 + user_lib for x86_64-unknown-none
 cargo test -p abi          # host-only ABI invariants
-./scripts/ci.sh            # phase2-test + optional short QEMU run
+./scripts/ci.sh            # phase3-test + optional short QEMU run
 ```
 
 ## Run under QEMU
@@ -44,4 +45,5 @@ Uses **`-serial stdio`** and **`-kernel`**. Whether the guest runs depends on QE
 |------|------|
 | `kernel/` | Kernel crate (boot, `mm`, `task`, `ipc`, `syscall`, …) |
 | `abi/` | Shared `no_std` syscall constants and `Message` |
-| `scripts/` | `phase1-test.sh`, `phase2-test.sh`, `ci.sh`, `run-qemu.sh` |
+| `user_lib/` | Minimal ring-3 `int 0x80` helpers; example linker + crt0 |
+| `scripts/` | `phase1-test.sh`, `phase2-test.sh`, `phase3-test.sh`, `ci.sh`, `run-qemu.sh` |

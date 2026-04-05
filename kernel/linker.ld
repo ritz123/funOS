@@ -40,6 +40,11 @@ SECTIONS
     . += 65536;
     stack_top = .;
 
-    /* End of loaded image (BSS + boot page tables + stack); used to reserve physical frames. */
+    /* Two 4 KiB pages: user recv scratch for init (base) and ping (base+0x1000). */
+    . = ALIGN(4096);
+    PROVIDE(user_ipc_scratch = .);
+    . += 8192;
+
+    /* End of loaded image; used to reserve physical frames. */
     PROVIDE(kernel_image_end = .);
 }

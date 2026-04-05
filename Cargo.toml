@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "abi"]
+members = ["kernel", "abi", "user_lib"]
 
 [workspace.package]
 edition = "2021"
