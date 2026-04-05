@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "abi"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

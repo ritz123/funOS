@@ -1,0 +1,5 @@
+# Kernel builds must pass --target x86_64-unknown-none (see scripts/ci.sh, scripts/phase1-test.sh).
+# No workspace default target so `cargo test -p abi` uses the host triple.
+
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=static"]

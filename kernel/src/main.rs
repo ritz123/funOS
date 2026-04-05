@@ -1,0 +1,161 @@
+//! Microkernel-style demo kernel: Multiboot2, serial, GDT/IDT/TSS, bitmap frames, heap,
+//! cooperative tasks + IPC, `int 0x80` syscalls, ring-3 user snippet, PIT/PIC timer IRQs.
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+#![feature(alloc_error_handler)]
+extern crate alloc;
+
+use abi::{Message, MULTIBOOT2_MAGIC};
+use core::arch::global_asm;
+use core::panic::PanicInfo;
+use multiboot2::{BootInformation, BootInformationHeader};
+use x86_64::instructions::interrupts;
+
+mod arch;
+mod ipc;
+mod mm;
+mod syscall;
+mod task;
+mod timer;
+mod user;
+
+/// Set `true` to run the ring-3 `user_entry` demo instead of cooperative tasks (never returns).
+const RUN_USER_DEMO: bool = false;
+
+global_asm!(include_str!("arch/x86_64/boot.S"), options(att_syntax));
+
+#[alloc_error_handler]
+fn alloc_error(_layout: core::alloc::Layout) -> ! {
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial_println!("kernel panic: {}", info);
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> ! {
+    arch::x86_64::serial::init();
+    serial_println!("microkernel demo: boot (Multiboot2 handoff)");
+
+    if multiboot_magic != MULTIBOOT2_MAGIC {
+        serial_println!("non-Multiboot2 magic {:#x}, continuing anyway", multiboot_magic);
+    }
+
+    let boot_info = unsafe {
+        BootInformation::load(multiboot_info as *const BootInformationHeader)
+            .expect("invalid Multiboot2 info")
+    };
+
+    let mut frames = mm::BitmapFrameAllocator::new();
+    frames.init_from_multiboot(&boot_info);
+    unsafe {
+        mm::FRAMES = Some(frames);
+    }
+    mm::init_heap();
+    serial_println!("mm: heap + physical bitmap ready");
+
+    arch::x86_64::gdt::init();
+    unsafe {
+        arch::x86_64::idt::init();
+    }
+    serial_println!("cpu: GDT + IDT loaded");
+
+    /* Timer / PIC: show IRQs before cooperative multitasking. */
+    unsafe {
+        arch::x86_64::pic::init(0x20, 0x28);
+        arch::x86_64::pic::mask_line(0, false);
+        for i in 1u8..16 {
+            arch::x86_64::pic::mask_line(i, true);
+        }
+        arch::x86_64::pit::init_frequency(100);
+    }
+    interrupts::enable();
+    let t0 = timer::ticks();
+    for _ in 0..500_000 {
+        x86_64::instructions::nop();
+    }
+    let t1 = timer::ticks();
+    serial_println!("irq: PIT ticks (approx 100 Hz) delta ~{}", t1.saturating_sub(t0));
+    interrupts::disable();
+
+    if RUN_USER_DEMO {
+        user_demo();
+    }
+
+    /* Cooperative tasks + IPC */
+    ipc::send(
+        0,
+        Message {
+            a: 1,
+            b: 0,
+            c: 0,
+            d: 0,
+        },
+    );
+
+    unsafe {
+        task::SCHEDULER = Some(task::Scheduler::new());
+        let s = task::SCHEDULER.as_mut().unwrap();
+        s.add(task::Task::new(0, "A", task_a));
+        s.add(task::Task::new(1, "B", task_b));
+        serial_println!("sched: starting cooperative ping-pong (A/B)");
+        s.run_first(0);
+    }
+}
+
+fn task_a() -> ! {
+    loop {
+        let _ = ipc::recv(1);
+        serial_print!("A");
+        ipc::send(
+            0,
+            Message {
+                a: 2,
+                b: 0,
+                c: 0,
+                d: 0,
+            },
+        );
+        task::yield_coop();
+    }
+}
+
+fn task_b() -> ! {
+    loop {
+        let _ = ipc::recv(0);
+        serial_print!("B");
+        ipc::send(
+            1,
+            Message {
+                a: 3,
+                b: 0,
+                c: 0,
+                d: 0,
+            },
+        );
+        task::yield_coop();
+    }
+}
+
+/* After cooperative demo we never reach here without changing boot flow;
+ * second-stage `user_demo` is linked for future use. */
+#[allow(dead_code)]
+fn user_demo() -> ! {
+    serial_println!("user: entering ring 3 (prints 'U' via syscall)");
+    static mut USER_STACK: [u8; 4096] = [0; 4096];
+    let top = unsafe { USER_STACK.as_mut_ptr().add(4096) as u64 };
+    unsafe {
+        syscall::enter_user_mode(user::user_entry as *const () as u64, top);
+    }
+    loop {
+        x86_64::instructions::hlt();
+    }
+}

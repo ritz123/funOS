@@ -1,0 +1,167 @@
+---
+name: x86 Microkernel QEMU OS
+overview: "Roadmap + status: a minimal x86_64 Rust (no_std) microkernel-style kernel is implemented in-repo (Multiboot2, serial, GDT/IDT/TSS, heap, bitmap frames, cooperative tasks + IPC, int 0x80 syscalls, PIC/PIT IRQ0). Phases 3–4 are partially complete; see Implementation progress."
+todos:
+  - id: phase-1-boot-traps
+    content: "Phase 1: Multiboot2 + serial + GDT/IDT/TSS + traps/syscall path"
+    status: completed
+  - id: phase-2-mm-tasks
+    content: "Phase 2: Frames, paging, kernel heap, Task + cooperative context switch"
+    status: completed
+  - id: phase-3-user-ipc
+    content: "Phase 3: User mode, syscall ABI, IPC/caps, init + ping-pong servers"
+    status: in_progress
+  - id: phase-4-time-irq-io
+    content: "Phase 4: Timer preemption, IRQ→IPC to drivers; optional virtio/FS/docs"
+    status: in_progress
+isProject: false
+---
+
+# x86 microkernel OS for QEMU — implementation plan
+
+## Scope and defaults
+
+- **Target**: **x86_64** in QEMU (recommended). 32-bit (i686) is possible but adds different paging and ABI details; stick to one ISA until the first milestone works.
+- **Boot**: **Multiboot2** — current tree boots as a raw **ELF** with a Multiboot2 header and is loaded with **`qemu -kernel`** (no GRUB ISO yet). A pre-built bootloader (GRUB / Limine) remains an optional packaging step.
+- **“Micro-system” architecture**: Treat this as a **microkernel**: a tiny privileged core (scheduling, address spaces, IPC, minimal device glue) with **drivers and policy in separate user-mode servers** communicating via messages and capabilities.
+- **Implementation language**: **Rust by default** — kernel, user-mode servers, shared ABI types, and host-side build/utility code should be Rust unless a hard constraint forces otherwise.
+
+## Language stack (Rust-first)
+
+| Area | Use Rust for | Exceptions (avoid unless necessary) |
+|------|----------------|--------------------------------------|
+| Kernel | Entire `no_std` kernel: boot entry (via `#[no_mangle]` / `naked` or tiny asm shims), GDT/IDT, MM, IPC, scheduler | **Thin `global_asm!` or `.S` stubs** only where the stable Rust story for your target is still awkward (e.g. some multiboot handoff layouts); keep them minimal and call into Rust immediately. |
+| Servers / `user_lib` | All user tasks and syscall wrappers; shared `#[repr(C)]` types for ABI | None expected for the planned scope. |
+| Build & images | **`cargo` workspace**, `kernel/build.rs` (linker script), **[`.cargo/config.toml`](.cargo/config.toml)** (`build-std`, `x86_64-unknown-none`) | **[`scripts/run-qemu.sh`](scripts/run-qemu.sh)** defaults to **`/usr/bin/qemu`** (override with **`QEMU=…`**). ISO/GRUB still optional. |
+
+**OOP in Rust**: use **structs + traits** (`Scheduler`, `PhysicalFrameAllocator`, `IpcEndpoint`, `BlockDevice` in user space), **`enum` state machines** where they fit, and **trait objects** sparingly (they allocate unless you use fixed vtables). Prefer **composition** and **generic type parameters** over deep hierarchies. Keep **`unsafe`** localized and documented (MMIO, context switch, raw table pointers).
+
+**Why not C/C++ here**: a single language reduces ABI drift and lets `user_lib` and kernel share crates (e.g. `abi-types` with `no_std` + re-exports). C++ is out of scope unless you later add a deliberate foreign server.
+
+## Microkernel architecture (conceptual)
+
+```mermaid
+flowchart TB
+  subgraph user [User space]
+    FS[FsServer]
+    DRV[DriverServers]
+    INIT[InitOrRootTask]
+  end
+  subgraph kernel [Kernel space]
+    MM[MemoryManager]
+    IPC[IpcAndCapabilities]
+    SCH[Scheduler]
+    IRQ[IrqMinimalGlue]
+  end
+  INIT --> IPC
+  FS --> IPC
+  DRV --> IPC
+  IRQ --> SCH
+  SCH --> user
+  MM --> user
+```
+
+
+
+**Kernel responsibilities (minimal)**:
+
+- **Boot handoff**: parse Multiboot2 info (memory map, framebuffer optional), set up early serial for logs.
+- **CPU setup**: GDT/TSS, IDT, syscall or interrupt-based system call path, user/kernel privilege separation (Ring 0 / Ring 3).
+- **Memory**: physical frame allocator, kernel page tables, map/create user address spaces.
+- **IPC**: synchronous messages (ports/endpoints), capability tables per task, transfer of page rights in messages (advanced milestone).
+- **Scheduling**: cooperative first, then preemptive with timer interrupt (APIC or PIT depending on depth).
+- **Interrupts**: only what the kernel must acknowledge; delegate device handling to user drivers via IRQ → IPC notification pattern.
+
+**Not** in the kernel (by design): file systems, network stack, most drivers (disk, NIC, keyboard) — these are **servers** with well-defined interfaces.
+
+## Object-oriented structure (how to apply it)
+
+Think in terms of **interfaces + implementations**, not deep inheritance trees.
+
+- **Traits** for swappable policy: e.g. `PhysicalFrameAllocator`, `Scheduler`, `IpcEndpoint`; user drivers implement `BlockDevice` or similar.
+- **Types**: `Task`, `AddressSpace`, `Capability`, `Endpoint` as structs with methods; use **`PhantomData`** and **`UnsafeCell`** only where the model requires it.
+- **Cross-cutting rule**: keep **dynamic dispatch** out of interrupt handlers’ hot paths where possible; **static dispatch** or **function tables** filled at boot.
+
+Suggested **Cargo workspace** layout:
+
+- `kernel/` — crate `kernel`: Multiboot2 entry, arch (`x86_64/`), `mm`, `ipc`, `task`, `syscall`
+- `abi/` or `kernel-user-shared/` — `no_std` types + constants for syscall numbers and message layouts (used by kernel and `user_lib`)
+- `user_lib/`, `servers/…` — **not created yet**; ring-3 demo lives in-kernel ([`kernel/src/user.rs`](kernel/src/user.rs)) behind **`RUN_USER_DEMO`** in [`kernel/src/main.rs`](kernel/src/main.rs).
+- `xtask/` (optional) — host `std` tool to build GRUB/Limine images and run QEMU
+- `linker.ld`, image recipes — live next to kernel or under `tools/` and are referenced from `build.rs` / `xtask`
+
+## Toolchain and QEMU
+
+- **Rust**: `rustup` + **`x86_64-unknown-none`** (or a small **custom target JSON** if you need fine-grained linker flags); **`rust-src`** component for `-Z build-std` if you go that route; **`bootimage`**, **`limine`/`grub-mkrescue`** via distro packages or `xtask` invoking them.
+- **Assembler**: prefer **`global_asm!`** in the kernel crate; add **`nasm`** / **`.S`** only for boot glue if you prefer.
+- **QEMU**: [`scripts/run-qemu.sh`](scripts/run-qemu.sh) uses **`/usr/bin/qemu`** by default, **`-display none`**, **`-serial stdio`**, **`-kernel`**; later add **`-drive`** / **`-device virtio-*`** for I/O milestones.
+- **Debugging**: `rust-gdb` / `gdb` with `-s -S`; **`bootloader` / custom GDB scripts** optional for pretty trap output.
+
+## Implementation progress (as of last update)
+
+Workspace layout: **`abi/`** (syscall constants + `Message`), **`kernel/`** (binary crate), **[`rust-toolchain.toml`](rust-toolchain.toml)** (nightly + `rust-src`), **[`scripts/run-qemu.sh`](scripts/run-qemu.sh)** / **[`scripts/ci.sh`](scripts/ci.sh)**.
+
+| Phase | Status | What exists | Gaps / next steps |
+|-------|--------|-------------|-------------------|
+| **1** | **Done** | [`kernel/src/arch/x86_64/boot.S`](kernel/src/arch/x86_64/boot.S) (32→64 + identity map), [`linker.ld`](kernel/linker.ld), COM1 [`serial.rs`](kernel/src/arch/x86_64/serial.rs), [`gdt.rs`](kernel/src/arch/x86_64/gdt.rs), [`idt.rs`](kernel/src/arch/x86_64/idt.rs) (#DE, #GP, #PF, #DF, #BP, **`int 0x80`**, IRQ **0x20**), Multiboot2 parse in [`main.rs`](kernel/src/main.rs) | Optional: GRUB/Limine image; `SYSCALL/SYSRET` MSRs instead of `int 0x80` |
+| **2** | **Done** | Bitmap allocator from memory map [`mm/frame.rs`](kernel/src/mm/frame.rs), heap [`mm/heap.rs`](kernel/src/mm/heap.rs), stub paging helpers [`mm/paging.rs`](kernel/src/mm/paging.rs), cooperative **`Task` / `Scheduler`** + asm switch [`task/mod.rs`](kernel/src/task/mod.rs) | Per-task **page tables** / `OffsetPageTable` integration not wired; boot asm maps **low 1 GiB** with huge pages (incl. **user bit** for demo) |
+| **3** | **Partial** | **IPC** mailboxes [`ipc/mod.rs`](kernel/src/ipc/mod.rs); **A/B kernel tasks** ping-pong in `main`; **syscalls** [`syscall.rs`](kernel/src/syscall.rs) + [`abi`](abi/src/lib.rs); **`enter_user_mode`** + **`user_entry`** ([`user.rs`](kernel/src/user.rs)); toggle **`RUN_USER_DEMO`** | No separate **user ELF** / `user_lib`; **capabilities** not enforced; **recv** over syscall is stubby (no safe return values into user GPRs); two **user** tasks exchanging messages not built |
+| **4** | **Partial** | **8259 PIC** + **PIT** [`pic.rs`](kernel/src/arch/x86_64/pic.rs), [`pit.rs`](kernel/src/arch/x86_64/pit.rs); **IRQ0** bumps [`TIMER_TICKS`](kernel/src/arch/x86_64/idt.rs); short **IF-on** busy-wait demo in `main` | **No preempt** from timer (switching from IRQ stack avoided); **IRQ → user driver** / **virtio** / **FS** / docs stretch **not started** |
+
+**Build:** from repo root, **`cargo build -p kernel`** → **`target/x86_64-unknown-none/debug/kernel`**.
+
+---
+
+## Phased roadmap
+
+Four milestones instead of many thin slices: each phase still has **internal** steps (bring-up before traps, allocator before paging, etc.), but you track progress by **one exit test per phase**.
+
+### Phase 1 — Boot, serial, and CPU traps
+
+- **Boot**: Multiboot2 entry, stack, **linker script**, reproducible build (kernel + GRUB ISO or Limine) and **one command** to run QEMU.
+- **Visibility**: **COM1 serial** logging from the kernel (hello / panic path).
+- **CPU**: **GDT** (user/kernel segments or correct 64-bit flat setup), **TSS** if needed for syscall/IST, **IDT** for faults (e.g. divide, #PF, #GP) and a **syscall** path (`SYSCALL/SYSRET` or a fixed interrupt vector for simplicity).
+- **Exit criteria**: Deterministic serial output on boot; provoking a fault prints useful diagnostics (vector, fault address where applicable).
+
+### Phase 2 — Memory, paging, and kernel tasks
+
+- **Physical memory**: parse Multiboot2 **memory map**; **bitmap or buddy** frame allocator.
+- **Virtual memory**: **4-level paging**, kernel mapped; duplicate or fork page tables when you add per-task spaces.
+- **Kernel heap**: slab, bump+free list, or similar — enough to allocate `Task`, IPC objects, etc.
+- **Scheduling (cooperative)**: `Task` objects (kernel stack, saved state, address-space pointer, empty or stub capability table); **context switch** between at least **two** runnable contexts (still all in Ring 0 is OK until Phase 3).
+- **Exit criteria**: Allocate frames, map a page, read/write from kernel; two tasks alternate under a **voluntary** `yield`-style path with distinct stack evidence (e.g. canaries or serial tags).
+
+### Phase 3 — User mode, syscalls, and IPC
+
+- **User mode**: **IRET** or **SYSCALL/SYSRET** trampoline into **Ring 3**; **user linker script** + minimal **crt0** for servers.
+- **Syscall ABI**: small stable set, e.g. `send`, `recv`, `yield`, `exit`, plus whatever you need for early debug (e.g. serial write).
+- **Microkernel core**: **endpoints** (ports), **send/recv**, **capabilities** as opaque handles the kernel checks; **init** as first user task; second task for **ping-pong** messages.
+- **Exit criteria**: User task logs via syscall; two user tasks exchange messages through the kernel.
+
+### Phase 4 — Time, interrupts, and I/O (plus optional stretch)
+
+- **Preemption**: **timer** (PIT first, LAPIC later) drives **preemptive** round-robin; two busy loops **interleave** on serial.
+- **Device model**: kernel **ACKs** PIC/IOAPIC; **IRQ → IPC** to a registered server (bind IRQ *N* to endpoint *X*).
+- **Stretch (same phase, optional)**: **Virtio-blk** (or similar) in user space, trivial **ramdisk/raw image**, minimal read-only FS or single-file demo; **ABI version**, boot args, and **debugging** notes in-repo.
+- **Exit criteria**: Preemption visibly fair; at least **one** IRQ path handled end-to-end in a **user** driver; stretch goals are optional polish.
+
+## Testing strategy
+
+- **Unit-test** allocators and IPC state machines on host with `cfg(test)` where possible (mock physical memory).
+- **Integration**: each phase has a QEMU script and expected serial output (golden strings).
+- **Regression**: keep a `scripts/ci.sh` that builds and runs smoke tests.
+
+## Risks and mitigations
+
+- **Complexity creep**: enforce “no driver in kernel” except bootstrap serial; everything else is a server.
+- **ABI churn**: version syscalls early; keep a single **`abi` crate** consumed by kernel and `user_lib`.
+- **Unsafe Rust**: centralize **MMIO** behind `read_volatile` / `write_volatile` or a small `Mmio<T>` wrapper; prove **`Send`/`Sync`** and **lifetime** story for shared kernel data; avoid **undefined behavior** in assembly boundaries (align stack, clobber lists, syscall ABI).
+
+## Deliverables summary
+
+1. **Phase 1**: Bootable **Multiboot2** x86_64 **ELF** under **`qemu -kernel`**; **serial** + **traps** + **`int 0x80`** — **delivered**.
+2. **Phase 2**: **Frame** bitmap + **kernel heap** + **cooperative** tasks — **delivered**; full **per-address-space paging** still **TODO**.
+3. **Phase 3**: **Syscall ABI** + **kernel IPC** demo + optional **ring-3** snippet — **partial**; **separate user processes** + **capabilities** — **TODO**.
+4. **Phase 4**: **Timer IRQ** + PIC/PIT — **partial**; **preemptive** scheduler from IRQ, **IRQ→IPC** to user, **virtio**/FS — **TODO**.
+
+This sequence keeps the microkernel boundary clear and maps cleanly onto a **Rust** codebase (traits + composition + minimal `unsafe`) without requiring a monolithic “everything in one `main`” design.
