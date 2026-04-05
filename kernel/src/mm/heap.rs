@@ -11,7 +11,7 @@ static mut HEAP_STORAGE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); 
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 pub fn init_heap() {
-    let start = unsafe { addr_of_mut!(HEAP_STORAGE) as *mut u8 };
+    let start = addr_of_mut!(HEAP_STORAGE) as *mut u8;
     unsafe {
         ALLOCATOR.lock().init(start, HEAP_SIZE);
     }

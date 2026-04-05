@@ -1,4 +1,5 @@
 //! Identity-mapped `OffsetPageTable` (virtual 0 == physical 0) for extra mappings.
+#![allow(dead_code)]
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::OffsetPageTable;
 use x86_64::structures::paging::PageTable;

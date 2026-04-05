@@ -2,10 +2,12 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::cell::SyncUnsafeCell;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TaskId(pub usize);
 
+#[allow(dead_code)]
 pub struct Task {
     pub id: TaskId,
     pub name: &'static str,
@@ -43,6 +45,7 @@ impl Task {
 pub struct Scheduler {
     tasks: Vec<Box<Task>>,
     pub current: usize,
+    #[allow(dead_code)]
     pub preempt_enabled: bool,
 }
 
@@ -59,6 +62,7 @@ impl Scheduler {
         self.tasks.push(Box::new(task));
     }
 
+    #[allow(dead_code)]
     pub fn enable_preemption(&mut self) {
         self.preempt_enabled = true;
     }
@@ -85,6 +89,7 @@ impl Scheduler {
         }
     }
 
+    #[allow(dead_code)]
     pub fn tick(&mut self) {
         if !self.preempt_enabled || self.tasks.len() < 2 {
             return;
@@ -93,10 +98,10 @@ impl Scheduler {
     }
 }
 
-pub static mut SCHEDULER: Option<Scheduler> = None;
+pub static SCHEDULER: SyncUnsafeCell<Option<Scheduler>> = SyncUnsafeCell::new(None);
 
 pub unsafe fn scheduler_mut() -> &'static mut Scheduler {
-    SCHEDULER.as_mut().expect("scheduler")
+    (&mut *SCHEDULER.get()).as_mut().expect("scheduler")
 }
 
 pub fn yield_coop() {

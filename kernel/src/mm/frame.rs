@@ -75,6 +75,7 @@ impl BitmapFrameAllocator {
         None
     }
 
+    #[allow(dead_code)]
     pub fn deallocate_frame(&mut self, frame: PhysFrame<Size4KiB>) {
         let idx = (frame.start_address().as_u64() / Size4KiB::SIZE) as usize;
         self.mark_free(idx);

@@ -4,6 +4,7 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 #![feature(alloc_error_handler)]
+#![feature(sync_unsafe_cell)]
 extern crate alloc;
 
 use abi::{Message, MULTIBOOT2_MAGIC};
@@ -57,7 +58,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> ! {
     let mut frames = mm::BitmapFrameAllocator::new();
     frames.init_from_multiboot(&boot_info);
     unsafe {
-        mm::FRAMES = Some(frames);
+        *mm::FRAMES.get() = Some(frames);
     }
     mm::init_heap();
     serial_println!("mm: heap + physical bitmap ready");
@@ -102,8 +103,9 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> ! {
     );
 
     unsafe {
-        task::SCHEDULER = Some(task::Scheduler::new());
-        let s = task::SCHEDULER.as_mut().unwrap();
+        let sched_slot = task::SCHEDULER.get();
+        *sched_slot = Some(task::Scheduler::new());
+        let s = (*sched_slot).as_mut().unwrap();
         s.add(task::Task::new(0, "A", task_a));
         s.add(task::Task::new(1, "B", task_b));
         serial_println!("sched: starting cooperative ping-pong (A/B)");
@@ -151,7 +153,11 @@ fn task_b() -> ! {
 fn user_demo() -> ! {
     serial_println!("user: entering ring 3 (prints 'U' via syscall)");
     static mut USER_STACK: [u8; 4096] = [0; 4096];
-    let top = unsafe { USER_STACK.as_mut_ptr().add(4096) as u64 };
+    let top = unsafe {
+        core::ptr::addr_of!(USER_STACK)
+            .cast::<u8>()
+            .add(4096) as u64
+    };
     unsafe {
         syscall::enter_user_mode(user::user_entry as *const () as u64, top);
     }
