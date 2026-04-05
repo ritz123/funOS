@@ -8,6 +8,9 @@ This document describes the x86_64 bare-metal kernel workspace as it exists toda
 
 | Path | Role |
 |------|------|
+| [`README.md`](../README.md) | Quickstart: build, tests, QEMU, links to **PLAN** and this reference. |
+| [`PLAN.md`](../PLAN.md) | Roadmap, phase status, testing table. |
+| [`docs/README.md`](README.md) | Index of documentation files. |
 | `Cargo.toml` | Workspace: members `kernel`, `abi`; `panic = abort` for dev/release. |
 | `rust-toolchain.toml` | Nightly toolchain; `rust-src` component listed (useful if you later use `build-std`). |
 | `.cargo/config.toml` | No default `build.target` (so host `cargo test -p abi` works). For `x86_64-unknown-none`, `-C relocation-model=static`. |
@@ -18,7 +21,8 @@ This document describes the x86_64 bare-metal kernel workspace as it exists toda
 | `kernel/src/arch/x86_64/boot.S` | Real entry: Multiboot2 header, protected mode setup, paging, long mode, calls `kernel_main`. |
 | `kernel/src/main.rs` | `global_asm!` includes `boot.S` (ATT syntax); defines `kernel_main`, tasks, panic/alloc handlers. |
 | `scripts/phase1-test.sh` | CI-style checks: build kernel, test `abi`, verify `.multiboot_header` and magic bytes. |
-| `scripts/ci.sh` | Build kernel for `x86_64-unknown-none`, optional short QEMU run. |
+| `scripts/phase2-test.sh` | Phase 1 checks plus **`nm`** for linker symbol **`kernel_image_end`**. |
+| `scripts/ci.sh` | Runs **`phase2-test.sh`**, optional short QEMU run. |
 | `scripts/run-qemu.sh` | Launches QEMU with `-kernel` pointing at the ELF. |
 
 ---
@@ -64,11 +68,12 @@ Three consecutive 4 KiB pages, zero-filled in BSS. The assembly clears **12 KiB*
 . = ALIGN(16);
 . += 65536;
 stack_top = .;
+PROVIDE(kernel_image_end = .);
 ```
 
-A **64 KiB** region reserved upward from the previous location; `stack_top` is the **exclusive** end (the assembly sets ESP/RSP to this value and aligns down).
+A **64 KiB** region reserved upward from the previous location; `stack_top` is the **exclusive** end (the assembly sets ESP/RSP to this value and aligns down). **`kernel_image_end`** is a linker-defined address equal to **`stack_top`** (end of the loaded image: headers, code, BSS, boot tables, stack). Rust uses **`addr_of!(kernel_image_end)`** only for its **value** (not to read memory there) when calling **`reserve_physical_range`** so the frame allocator does not reuse pages that overlap the kernel.
 
-**Symbols exported to assembly:** `boot_pml4`, `boot_pdpt`, `boot_pd`, `stack_top`, and implicitly `_start` as entry.
+**Symbols:** `boot_pml4`, `boot_pdpt`, `boot_pd`, `stack_top`, **`kernel_image_end`**, and **`_start`** (entry).
 
 ---
 
@@ -89,7 +94,7 @@ The bootloader scans the first 32 KiB of the loaded image for this structure.
 
 **Terminator tag (type 0):** type 0, flags 0, size 8.
 
-The phase-1 script checks that `objdump` of `.multiboot_header` contains the bytes **`d6 50 52 e8`** (LE `0xE85250D6`).
+**Phase 1 / 2 scripts:** `objdump` of `.multiboot_header` must contain the bytes **`d6 50 52 e8`** (LE `0xE85250D6`). Phase 2 additionally requires **`nm`** to list **`kernel_image_end`**.
 
 **Important distinction (also in `abi`):**
 
@@ -178,12 +183,13 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> !
 
 1. **Serial init** (COM1) → first line to the log.
 2. Optional warning if `multiboot_magic != MULTIBOOT2_MAGIC`.
-3. **Parse Multiboot2** → **frame allocator** `init_from_multiboot`, store in **`FRAMES`** (`SyncUnsafeCell<Option<...>>`).
+3. **Parse Multiboot2** → **`init_from_multiboot`**, **`reserve_physical_range(0x100000, kernel_image_end)`**, store in **`FRAMES`**.
 4. **`init_heap`** — 512 KiB static buffer + `linked_list_allocator::LockedHeap` as `#[global_allocator]`.
-5. **`gdt::init`** then **`idt::init`** (unsafe).
-6. **PIC remap** to vectors **0x20–0x2F**; unmask only **IRQ0** (timer); **PIT** programmed for ~100 Hz.
-7. **STI**, spin ~500k NOPs, read **timer ticks**, **CLI**, print delta (sanity check that IRQ0 fires).
-8. If **`RUN_USER_DEMO`**: `user_demo()` (ring 3); else **IPC seed** + **cooperative scheduler** with two tasks.
+5. **`map_probe_page` + `probe_mapped_page`** — extend page tables at **`0x4000_0000`**, assert read/write.
+6. **`gdt::init`** then **`idt::init`** (unsafe).
+7. **PIC remap** to vectors **0x20–0x2F**; unmask only **IRQ0** (timer); **PIT** programmed for ~100 Hz.
+8. **STI**, spin ~500k NOPs, read **timer ticks**, **CLI**, print delta (sanity check that IRQ0 fires).
+9. If **`RUN_USER_DEMO`**: `user_demo()` (ring 3); else **IPC seed** + **cooperative scheduler** with two tasks.
 
 ---
 
@@ -255,8 +261,9 @@ Single static **`InterruptDescriptorTable`**, initialized through **`addr_of_mut
   - If **physical address ≥ 16 MiB**, mark frame **free** in the bitmap.
 - **Rationale:** Everything below 16 MiB is treated as boot/kernel/bootloader turf without a finer map in this demo.
 - **`allocate_frame`:** First free bit, mark used, return **`PhysFrame<Size4KiB>`**.
-- **`unsafe impl FrameAllocator<Size4KiB>`:** For interoperability with `x86_64` paging APIs (not fully wired in `main` yet).
-- **`FRAMES` global:** Filled once at boot; **no current reader** in Rust code paths (reserved for future MM code).
+- **`reserve_physical_range(start, end)`:** Marks every 4 KiB frame overlapping **`[start, end)`** as used. **`main`** calls this for **`0x100000` … `kernel_image_end`** (linker symbol after stack in [`linker.ld`](../kernel/linker.ld)) so the allocator will not hand out frames that overlap the loaded kernel image.
+- **`unsafe impl FrameAllocator<Size4KiB>`:** For interoperability with `x86_64` paging APIs.
+- **`FRAMES` global:** Filled at boot; **`map_probe_page`** consumes frames from it during paging setup.
 
 ---
 
@@ -268,12 +275,13 @@ Single static **`InterruptDescriptorTable`**, initialized through **`addr_of_mut
 
 ---
 
-## 15. Paging helpers (`mm/paging.rs`)
+## 15. Paging (`mm/paging.rs`)
 
 - **`active_level_4_table`:** Reads **CR3**, treats the physical address of PML4 as a **mutable `PageTable` pointer** (identity map assumption).
-- **`init_mapper`:** Wraps in **`OffsetPageTable::new(..., VirtAddr::new(0))`** — identity **offset 0**.
-
-These are **placeholders** for future mapping work; not called from `kernel_main` today.
+- **`init_mapper`:** Returns **`OffsetPageTable::new(l4, VirtAddr::new(0))`** — reserved for higher-level mapping helpers (not required for the manual walk below).
+- **`PROBE_VIRT`:** **`0x4000_0000`** — first page of the 1–2 GiB window under **PML4[0]** / **PDPT[1]**; unmapped by boot’s first **PDPT[0]** PD alone.
+- **`map_probe_page(frames)`:** Allocates **PD**, **PT**, and **data** frames; sets **PDPT[1] → PD**, **PD[0] → PT**, **PT[0] → data** with **PRESENT | WRITABLE** (and **GLOBAL** on the leaf); **`tlb::flush(PROBE_VIRT)`**.
+- **`probe_mapped_page`:** Writes and reads a **`u64`** at **`PROBE_VIRT`**; **`kernel_main`** asserts readback matches (Phase 2 exit check).
 
 ---
 
@@ -316,6 +324,7 @@ Builds an **`iretq` frame** on the current kernel stack: **SS, RSP, RFLAGS, CS, 
 
 **`Task`:**
 
+- **`cr3`:** **`0`** = shared kernel page tables; future per-task address spaces would store each task’s **CR3** here and load it on switch.
 - **4 KiB** on-stack array; **`rsp`** holds the **saved stack pointer** for the synthetic “first run”.
 - **`Task::new`:** From the **high end** of the stack, writes a **fake return frame** for **`switch_inner`**: pushed **`entry`** as if **`call`**ed, then **six** `u64` zero words (callee-saved slots that **`switch_inner`** will **pop**). So the first **`ret`** in **`run_first`** jumps to **`entry`**.
 
@@ -361,6 +370,9 @@ cargo test -p abi
 
 # Scripted phase-1 checks (build + abi tests + readelf/objdump)
 ./scripts/phase1-test.sh
+
+# Phase 2: above + nm kernel_image_end
+./scripts/phase2-test.sh
 ```
 
 ---
@@ -371,7 +383,7 @@ cargo test -p abi
 
 `qemu-system-x86_64 -display none -kernel <ELF> -serial stdio -no-reboot -no-shutdown`
 
-Whether the guest actually executes this Multiboot2 ELF and reaches **`kernel_main`** depends on **QEMU version and machine type** (`-kernel` Multiboot2 support varies). The **phase-1 script** intentionally validates the **linked artifact** (section layout and header magic) so CI remains meaningful even when **serial output is empty** in some environments. If you need a guaranteed boot path, a **Multiboot2-aware loader** (GRUB, Limine) on an ISO is the portable fix.
+Whether the guest actually executes this Multiboot2 ELF and reaches **`kernel_main`** depends on **QEMU version and machine type** (`-kernel` Multiboot2 support varies). The **phase-1 / phase-2 scripts** intentionally validate the **linked artifact** (section layout, header magic, **`kernel_image_end`**) so CI remains meaningful even when **serial output is empty** in some environments. If you need a guaranteed boot path, a **Multiboot2-aware loader** (GRUB, Limine) on an ISO is the portable fix.
 
 ---
 
@@ -386,8 +398,9 @@ Whether the guest actually executes this Multiboot2 ELF and reaches **`kernel_ma
        ▼
    kernel_main
        ├── serial
-       ├── multiboot2 → frame bitmap → FRAMES (global)
-       ├── heap init → global alloc → Vec<Task>
+       ├── multiboot2 → frame bitmap → reserve kernel_image_end → FRAMES
+       ├── heap init (LockedHeap)
+       ├── map_probe_page @ 0x40000000 (PDPT[1] chain)
        ├── GDT/TSS → selectors for user/iretq
        ├── IDT → exceptions, 0x20 timer, 0x80 syscall
        ├── PIC + PIT → IRQ0 → TIMER_TICKS

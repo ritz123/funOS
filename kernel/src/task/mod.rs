@@ -11,6 +11,8 @@ pub struct TaskId(pub usize);
 pub struct Task {
     pub id: TaskId,
     pub name: &'static str,
+    /// CR3 for a private address space; `0` means shared kernel page tables (Phase 2 default).
+    pub cr3: u64,
     stack: [u8; 4096],
     /// Saved kernel RSP while this task is not running.
     pub rsp: u64,
@@ -22,6 +24,7 @@ impl Task {
         let mut t = Task {
             id: TaskId(id),
             name,
+            cr3: 0,
             stack: [0; 4096],
             rsp: 0,
             entry,

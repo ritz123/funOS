@@ -58,10 +58,30 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> ! {
     let mut frames = mm::BitmapFrameAllocator::new();
     frames.init_from_multiboot(&boot_info);
     unsafe {
+        extern "C" {
+            static kernel_image_end: u8;
+        }
+        let k_end = core::ptr::addr_of!(kernel_image_end) as u64;
+        frames.reserve_physical_range(0x100000, k_end);
         *mm::FRAMES.get() = Some(frames);
     }
     mm::init_heap();
-    serial_println!("mm: heap + physical bitmap ready");
+    serial_println!("mm: heap + physical bitmap + kernel image reserved");
+
+    unsafe {
+        let f = (*mm::FRAMES.get()).as_mut().unwrap();
+        mm::map_probe_page(f).expect("Phase 2: map_probe_page");
+        let (wrote, readback) = mm::probe_mapped_page();
+        assert_eq!(
+            wrote, readback,
+            "mapped page at PROBE_VIRT must read back written value"
+        );
+        serial_println!(
+            "mm: Phase 2 paging OK — 4K @ {:#x} probe {:#x}",
+            mm::PROBE_VIRT,
+            readback
+        );
+    }
 
     arch::x86_64::gdt::init();
     unsafe {

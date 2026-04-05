@@ -63,6 +63,23 @@ impl BitmapFrameAllocator {
         self.bitmap[byte] & (1 << bit) == 0
     }
 
+    /// Mark every 4 KiB frame overlapping `[start, end)` as used (for kernel image, MMIO, etc.).
+    pub fn reserve_physical_range(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let page = Size4KiB::SIZE;
+        let mut a = start & !(page - 1);
+        let end = (end + page - 1) & !(page - 1);
+        while a < end {
+            let fi = (a / page) as usize;
+            if fi < self.bitmap.len() * 8 {
+                self.mark_used(fi);
+            }
+            a += page;
+        }
+    }
+
     pub fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
         let max = self.bitmap.len() * 8;
         for i in 0..max {

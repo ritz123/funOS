@@ -39,4 +39,7 @@ SECTIONS
     . = ALIGN(16);
     . += 65536;
     stack_top = .;
+
+    /* End of loaded image (BSS + boot page tables + stack); used to reserve physical frames. */
+    PROVIDE(kernel_image_end = .);
 }
