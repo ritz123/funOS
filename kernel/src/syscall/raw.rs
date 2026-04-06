@@ -12,6 +12,7 @@ use x86_64::VirtAddr;
 use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::serial;
 use crate::ipc;
+use crate::syscall;
 
 global_asm!(include_str!("../arch/x86_64/syscall_asm.S"), options(att_syntax));
 global_asm!(include_str!("../arch/x86_64/user_phase3.S"), options(att_syntax));
@@ -116,6 +117,21 @@ pub fn notify_after_send(port: usize) {
 pub extern "C" fn handle_syscall_from_asm(frame_ptr: *mut SyscallFullFrame) {
     let f = unsafe { &mut *frame_ptr };
     let nr = f.rax;
+
+    if syscall::linux_compat_mode() {
+        syscall::set_user_syscall_context(true);
+        unsafe {
+            f.rax = syscall::linux_x86_64::dispatch(nr, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+        }
+        syscall::set_user_syscall_context(false);
+        if let Some(next) = crate::proc::exec::take_exec_transition() {
+            f.rip = next.rip;
+            f.user_rsp = next.user_rsp;
+            f.rax = 0;
+        }
+        return;
+    }
+
     let cur = CURRENT_USER.load(Ordering::Relaxed);
 
     match nr {

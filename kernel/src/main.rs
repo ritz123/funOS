@@ -13,9 +13,12 @@ use core::panic::PanicInfo;
 use x86_64::instructions::interrupts;
 
 mod arch;
+mod elf;
+mod fs;
 mod ipc;
 mod irq;
 mod mm;
+mod proc;
 mod shell;
 mod syscall;
 mod task;
@@ -31,7 +34,9 @@ const RUN_PHASE3_USERS: bool = false;
 /// Phase 4: cooperative kernel tasks A/B plus timer server C, timer IRQ → port 2, preemptive RR.
 const RUN_KERNEL_PREEMPT_DEMO: bool = true;
 /// Boot into the interactive serial shell instead of the scheduler demo.
-const RUN_INTERACTIVE_SHELL: bool = true;
+const RUN_INTERACTIVE_SHELL: bool = false;
+/// Boot directly into a BusyBox-style userspace shell loop.
+const RUN_BUSYBOX_COMPAT_SHELL: bool = true;
 
 global_asm!(include_str!("arch/x86_64/boot.S"), options(att_syntax));
 
@@ -114,6 +119,25 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, _multiboot_info: u32) -> ! {
     serial_println!("irq: PIT ticks (approx 100 Hz) delta ~{}", t1.saturating_sub(t0));
     interrupts::disable();
 
+    fs::fd::init_bootstrap();
+    if let Some(initrd) = unsafe { first_multiboot_module(_multiboot_info) } {
+        match fs::mount_initramfs(initrd) {
+            Ok(n) => serial_println!("initramfs: mounted, installed {} known files", n),
+            Err(e) => serial_println!("initramfs: parse error: {}", e),
+        }
+    } else {
+        serial_println!("initramfs: no multiboot module found");
+    }
+    let init_pid = proc::init_bootstrap();
+    serial_println!("proc: bootstrap process initialized pid={}", init_pid);
+
+    if RUN_BUSYBOX_COMPAT_SHELL {
+        serial_println!("running linux-compat syscall selftest...");
+        syscall::set_linux_compat_mode(true);
+        syscall::linux_x86_64::selftest();
+        busybox_compat_shell();
+    }
+
     if RUN_INTERACTIVE_SHELL {
         interrupts::enable();
         shell::run();
@@ -156,6 +180,59 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, _multiboot_info: u32) -> ! {
         irq::KERNEL_PREEMPT_SCHED_ACTIVE.store(true, core::sync::atomic::Ordering::SeqCst);
         interrupts::enable();
         s.run_first(0);
+    }
+}
+
+unsafe fn first_multiboot_module(mbi_ptr: u32) -> Option<&'static [u8]> {
+    if mbi_ptr == 0 {
+        return None;
+    }
+    let base = mbi_ptr as usize;
+    let total_size = *(base as *const u32) as usize;
+    if total_size < 16 {
+        return None;
+    }
+    let mut off = 8usize;
+    while off + 8 <= total_size {
+        let tag = base + off;
+        let typ = *(tag as *const u32);
+        let size = *((tag + 4) as *const u32) as usize;
+        if size < 8 || off + size > total_size {
+            break;
+        }
+        if typ == 3 && size >= 16 {
+            let mod_start = *((tag + 8) as *const u32) as usize;
+            let mod_end = *((tag + 12) as *const u32) as usize;
+            if mod_end > mod_start {
+                let len = mod_end - mod_start;
+                return Some(core::slice::from_raw_parts(mod_start as *const u8, len));
+            }
+        }
+        if typ == 0 {
+            break;
+        }
+        off = (off + size + 7) & !7;
+    }
+    None
+}
+
+fn busybox_compat_shell() -> ! {
+    serial_println!("boot: entering BusyBox-compatible userspace shell");
+    unsafe {
+        mm::allow_user_access_for_identity_2m(user::linux_busybox_sh_entry as *const () as u64)
+            .expect("allow user exec on low identity mapping");
+    }
+    static mut USER_STACK: [u8; 8192] = [0; 8192];
+    let top = unsafe {
+        core::ptr::addr_of!(USER_STACK)
+            .cast::<u8>()
+            .add(8192) as u64
+    };
+    unsafe {
+        syscall::enter_user_mode(user::linux_busybox_sh_entry as *const () as u64, top);
+    }
+    loop {
+        x86_64::instructions::hlt();
     }
 }
 

@@ -8,11 +8,16 @@ TARGET="${TARGET:-x86_64-unknown-none}"
 KERNEL="${1:-$ROOT/target/$TARGET/debug/kernel}"
 ISO="$ROOT/target/os-boot.iso"
 STAGE="$ROOT/target/grub_isofiles"
+INITRAMFS="$ROOT/target/initramfs.cpio"
 AUTO_BUILD="${OS_QEMU_AUTO_BUILD:-1}"
 
 if [[ "$AUTO_BUILD" == "1" ]]; then
   echo "os: building kernel (target=$TARGET)..." >&2
   cargo build -p kernel --target "$TARGET"
+  if ! "$ROOT/scripts/build-initramfs.sh" "$INITRAMFS" >/dev/null 2>&1; then
+    echo "os: initramfs build failed, using empty placeholder module" >&2
+    : > "$INITRAMFS"
+  fi
 fi
 
 if command -v qemu-system-x86_64 >/dev/null 2>&1; then
@@ -36,9 +41,13 @@ if [[ "$BOOT_MODE" == "iso" ]] && [[ -n "$mkrescue_bin" ]] && command -v xorriso
     echo "Kernel missing: $KERNEL — run: cargo build -p kernel --target $TARGET" >&2
     exit 1
   fi
+  if [[ ! -f "$INITRAMFS" ]]; then
+    : > "$INITRAMFS"
+  fi
   mkdir -p "$STAGE/boot/grub"
   cp "$ROOT/boot/grub/grub.cfg" "$STAGE/boot/grub/grub.cfg"
   cp "$KERNEL" "$STAGE/boot/kernel"
+  cp "$INITRAMFS" "$STAGE/boot/initramfs.cpio"
   if [[ ! -f "$ISO" ]] || [[ "$KERNEL" -nt "$ISO" ]] || [[ "$ROOT/boot/grub/grub.cfg" -nt "$ISO" ]]; then
     _grub_log="$(mktemp)"
     if ! "$mkrescue_bin" -o "$ISO" "$STAGE" >"$_grub_log" 2>&1; then

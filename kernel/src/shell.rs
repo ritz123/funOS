@@ -16,7 +16,7 @@ fn execute_command(line: &str) {
 
     match cmd {
         "help" => {
-            serial_println!("commands: help echo ticks clear halt reboot");
+            serial_println!("commands: help echo ticks procstat clear linuxdemo linuxexecdemo halt reboot");
         }
         "echo" => {
             let rest = line.strip_prefix("echo").unwrap_or("").trim_start();
@@ -25,9 +25,46 @@ fn execute_command(line: &str) {
         "ticks" => {
             serial_println!("ticks={}", crate::timer::ticks());
         }
+        "procstat" => {
+            if let Some(p) = crate::proc::get(1) {
+                serial_println!(
+                    "pid={} ppid={} name={} state={:?} cr3={:#x}",
+                    p.pid,
+                    p.ppid,
+                    p.name,
+                    p.state,
+                    p.cr3
+                );
+            } else {
+                serial_println!("no process with pid=1");
+            }
+        }
         "clear" => {
             vga::clear();
             serial_println!("[screen cleared]");
+        }
+        "linuxdemo" => {
+            serial_println!("running linux-compat syscall selftest...");
+            crate::syscall::set_linux_compat_mode(true);
+            crate::syscall::linux_x86_64::selftest();
+            crate::syscall::set_linux_compat_mode(false);
+        }
+        "linuxexecdemo" => {
+            serial_println!("launching user execve demo...");
+            crate::syscall::set_linux_compat_mode(true);
+            match crate::proc::exec::prepare_exec_image("/bin/busybox") {
+                Ok(prep) => unsafe {
+                    crate::syscall::enter_user_mode(prep.entry, prep.initial_rsp);
+                },
+                Err(errno) => {
+                    serial_println!("linuxexecdemo: prepare_exec_image failed errno={}", errno);
+                    crate::syscall::set_linux_compat_mode(false);
+                    return;
+                }
+            }
+            loop {
+                x86_64::instructions::hlt();
+            }
         }
         "halt" => {
             serial_println!("halting CPU");
