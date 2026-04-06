@@ -42,6 +42,7 @@ Builds **`target/os-boot.iso`** (GRUB + Multiboot2) when **`grub2-mkrescue`**/**
 
 - **[PLAN.md](PLAN.md)** — phases, roadmap, status table  
 - **[docs/CODEBASE_LOW_LEVEL.md](docs/CODEBASE_LOW_LEVEL.md)** — detailed implementation reference  
+- **[docs/book/README.md](docs/book/README.md)** — book-style teaching guide (control-flow narrative + function atlas + labs)
 - **[docs/README.md](docs/README.md)** — doc index
 
 ## Layout
