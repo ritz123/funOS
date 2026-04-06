@@ -5,3 +5,4 @@ pub mod idt;
 pub mod pic;
 pub mod pit;
 pub mod serial;
+pub mod vga;

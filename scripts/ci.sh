@@ -2,10 +2,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-"$ROOT/scripts/phase3-test.sh"
-QEMU="${QEMU:-/usr/bin/qemu}"
-if [[ -x "$QEMU" ]]; then
+"$ROOT/scripts/phase4-test.sh"
+if command -v qemu-system-x86_64 >/dev/null 2>&1 || [[ -x /usr/bin/qemu-system-x86_64 ]] || [[ -x /usr/bin/qemu ]]; then
   timeout 5s "$ROOT/scripts/run-qemu.sh" || true
 else
-  echo "QEMU not found at $QEMU; build only. Set QEMU to override."
+  echo "qemu-system-x86_64 not found; skipping guest smoke."
 fi

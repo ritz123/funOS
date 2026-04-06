@@ -7,6 +7,9 @@ use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
+pub const IST_DF_INDEX: u16 = 0;
+pub const IST_TIMER_INDEX: u16 = 1;
+
 #[allow(dead_code)]
 struct Selectors {
     kernel_code: SegmentSelector,
@@ -22,13 +25,19 @@ static mut SEL: MaybeUninit<Selectors> = MaybeUninit::uninit();
 
 pub fn init() {
     const STACK_SIZE: usize = 4096 * 5;
-    static mut IST_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
+    static mut RSP0_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
+    static mut DF_IST_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
+    static mut TIMER_IST_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
 
     unsafe {
         let mut tss = TaskStateSegment::new();
-        let stack_top =
-            VirtAddr::from_ptr(addr_of_mut!(IST_STACK)) + STACK_SIZE as u64;
-        tss.privilege_stack_table[0] = stack_top;
+        let rsp0_top = VirtAddr::from_ptr(addr_of_mut!(RSP0_STACK)) + STACK_SIZE as u64;
+        let df_ist_top = VirtAddr::from_ptr(addr_of_mut!(DF_IST_STACK)) + STACK_SIZE as u64;
+        let timer_ist_top = VirtAddr::from_ptr(addr_of_mut!(TIMER_IST_STACK)) + STACK_SIZE as u64;
+
+        tss.privilege_stack_table[0] = rsp0_top;
+        tss.interrupt_stack_table[IST_DF_INDEX as usize] = df_ist_top;
+        tss.interrupt_stack_table[IST_TIMER_INDEX as usize] = timer_ist_top;
         let tss_cell = addr_of_mut!(TSS_STORAGE);
         tss_cell.write(MaybeUninit::new(tss));
         let tss_ref = (*tss_cell).assume_init_mut();
@@ -61,6 +70,14 @@ pub fn init() {
             tss_selector,
         }));
     }
+}
+
+pub fn kernel_code_selector() -> SegmentSelector {
+    unsafe { (*addr_of_mut!(SEL)).assume_init_ref().kernel_code }
+}
+
+pub fn kernel_data_selector() -> SegmentSelector {
+    unsafe { (*addr_of_mut!(SEL)).assume_init_ref().kernel_data }
 }
 
 pub fn user_code_selector() -> SegmentSelector {

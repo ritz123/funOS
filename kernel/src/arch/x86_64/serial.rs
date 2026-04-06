@@ -2,6 +2,7 @@
 use spin::Mutex;
 use uart_16550::SerialPort;
 use x86_64::instructions::interrupts;
+use x86_64::instructions::port::Port;
 
 static SERIAL: Mutex<Option<SerialPort>> = Mutex::new(None);
 
@@ -33,4 +34,17 @@ macro_rules! serial_println {
 
 pub fn _print(args: core::fmt::Arguments) {
     print(args);
+}
+
+/// Best-effort non-blocking read from COM1.
+pub fn try_read_byte() -> Option<u8> {
+    interrupts::without_interrupts(|| unsafe {
+        let mut lsr: Port<u8> = Port::new(0x3F8 + 5);
+        // LSR bit 0: data ready.
+        if (lsr.read() & 0x01) == 0 {
+            return None;
+        }
+        let mut data: Port<u8> = Port::new(0x3F8);
+        Some(data.read())
+    })
 }

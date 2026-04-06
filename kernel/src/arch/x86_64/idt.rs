@@ -16,10 +16,14 @@ pub unsafe fn init() {
     idt.general_protection_fault
         .set_handler_fn(general_protection_fault_handler);
     idt.page_fault.set_handler_fn(page_fault_handler);
-    idt.double_fault.set_handler_fn(double_fault_handler);
+    idt.double_fault
+        .set_handler_fn(double_fault_handler)
+        .set_stack_index(crate::arch::x86_64::gdt::IST_DF_INDEX);
     idt.breakpoint.set_handler_fn(breakpoint_handler);
 
-    idt[0x20].set_handler_fn(timer_irq_handler);
+    idt[0x20]
+        .set_handler_fn(timer_irq_handler)
+        .set_stack_index(crate::arch::x86_64::gdt::IST_TIMER_INDEX);
     unsafe {
         idt[0x80]
             .set_handler_addr(VirtAddr::new(syscall::syscall_80_entry as *const () as u64))
@@ -80,8 +84,12 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     crate::serial_println!("EXCEPTION: #BP breakpoint\n{:#?}", frame);
 }
 
-extern "x86-interrupt" fn timer_irq_handler(_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn timer_irq_handler(mut stack_frame: InterruptStackFrame) {
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
     pic::end_of_interrupt(0);
+    crate::irq::deliver_timer_tick_ipc();
+    unsafe {
+        crate::task::timer_tick_preempt(&mut stack_frame);
+    }
 }
 

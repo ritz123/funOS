@@ -17,6 +17,9 @@ pub const SYSCALL_YIELD_PEER: u64 = 6;
 /// Fixed-size message for early IPC.
 pub const MSG_CAP: usize = 8;
 
+/// Mailbox port where the kernel delivers PIT timer ticks (IRQ → IPC).
+pub const IPC_PORT_TIMER: usize = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Message {

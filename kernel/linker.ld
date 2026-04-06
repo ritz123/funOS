@@ -36,8 +36,9 @@ SECTIONS
     boot_pdpt = .; . += 4096;
     boot_pd = .; . += 4096;
 
+    /* Boot stack: must fit `BitmapFrameAllocator` (~16 KiB) on stack in `kernel_main` plus Rust frames. */
     . = ALIGN(16);
-    . += 65536;
+    . += 262144;
     stack_top = .;
 
     /* Two 4 KiB pages: user recv scratch for init (base) and ping (base+0x1000). */

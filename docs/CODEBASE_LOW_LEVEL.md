@@ -183,7 +183,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info: u32) -> !
 
 1. **Serial init** (COM1) → first line to the log.
 2. Optional warning if `multiboot_magic != MULTIBOOT2_MAGIC`.
-3. **Parse Multiboot2** → **`init_from_multiboot`**, **`reserve_physical_range(0x100000, kernel_image_end)`**, store in **`FRAMES`**.
+3. **`BitmapFrameAllocator::init_for_boot`**, **`reserve_physical_range(0x100000, kernel_image_end)`**, store in **`FRAMES`** (no MBI tag walk; see §13).
 4. **`init_heap`** — 512 KiB static buffer + `linked_list_allocator::LockedHeap` as `#[global_allocator]`.
 5. **`map_probe_page` + `probe_mapped_page`** — extend page tables at **`0x4000_0000`**, assert read/write.
 6. **`gdt::init`** then **`idt::init`** (unsafe).
@@ -247,9 +247,10 @@ Single static **`InterruptDescriptorTable`**, initialized through **`addr_of_mut
 
 ---
 
-## 12. Timer module (`timer.rs`)
+## 12. Timer module (`timer.rs`) and IRQ → IPC (`irq.rs`)
 
 - **`ticks()`:** Reads **`idt::TIMER_TICKS`** with `Ordering::Relaxed` (IRQ handler is the only writer; reader does not need synchronization with other atomics).
+- **[`irq.rs`](../kernel/src/irq.rs):** **`deliver_timer_tick_ipc`** — **`ipc::send`** on **`abi::IPC_PORT_TIMER`** so kernel (or user) waiters can **`recv`** timer notifications. **`KERNEL_PREEMPT_SCHED_ACTIVE`** gates timer **preemption** so it only runs while the cooperative scheduler demo is live (not during early boot or ring-3-only runs).
 
 ---
 
@@ -257,9 +258,7 @@ Single static **`InterruptDescriptorTable`**, initialized through **`addr_of_mut
 
 - **`BitmapFrameAllocator`:** **`FRAME_BYTES = 131072/8`** bytes → **131072 bits** → **512 MiB** of 4 KiB frames tracked.
 - **Initial state in `new()`:** All bits **1** (reserved).
-- **`init_from_multiboot`:** Clears to all reserved again, then walks **`memory_map_tag()`**; for each **available** region, for each 4 KiB frame fully inside the region:
-  - If **physical address ≥ 16 MiB**, mark frame **free** in the bitmap.
-- **Rationale:** Everything below 16 MiB is treated as boot/kernel/bootloader turf without a finer map in this demo.
+- **`init_for_boot`:** Clears to all reserved, then frees a conservative **16 MiB … 512 MiB** window (avoids `multiboot2`’s MBI **`TagIter` alignment `assert!`** on some GRUB builds). The boot stack in [`linker.ld`](../kernel/linker.ld) is **256 KiB** so `kernel_main` can hold the **~16 KiB** `BitmapFrameAllocator` on the stack safely (a **64 KiB** stack overflowed silently after the first `serial_println!`). **Legacy:** walking **`memory_map_tag()`** from GRUB was flaky for ISO boot.
 - **`allocate_frame`:** First free bit, mark used, return **`PhysFrame<Size4KiB>`**.
 - **`reserve_physical_range(start, end)`:** Marks every 4 KiB frame overlapping **`[start, end)`** as used. **`main`** calls this for **`0x100000` … `kernel_image_end`** (linker symbol after stack in [`linker.ld`](../kernel/linker.ld)) so the allocator will not hand out frames that overlap the loaded kernel image.
 - **`unsafe impl FrameAllocator<Size4KiB>`:** For interoperability with `x86_64` paging APIs.
@@ -321,19 +320,22 @@ Builds an **`iretq` frame** on the current kernel stack: **SS, RSP, RFLAGS, CS, 
 
 ---
 
-## 18. Tasks and cooperative switch (`task/mod.rs`)
+## 18. Tasks, cooperative switch, timer preemption (`task/mod.rs`)
 
 **`Task`:**
 
 - **`cr3`:** **`0`** = shared kernel page tables; future per-task address spaces would store each task’s **CR3** here and load it on switch.
 - **4 KiB** on-stack array; **`rsp`** holds the **saved stack pointer** for the synthetic “first run”.
+- **`saved_irq`:** **`Option<SavedIrqFrame>`** — filled when the task is preempted by **IRQ0**; used to restore **`InterruptStackFrame`** on return from the timer handler (**`iretq`**).
 - **`Task::new`:** From the **high end** of the stack, writes a **fake return frame** for **`switch_inner`**: pushed **`entry`** as if **`call`**ed, then **six** `u64` zero words (callee-saved slots that **`switch_inner`** will **pop**). So the first **`ret`** in **`run_first`** jumps to **`entry`**.
 
 **`Scheduler`:**
 
-- **`Vec<Box<Task>>`**, **`current`** index.
+- **`Vec<Box<Task>>`**, **`current`** index, **`preempt_enabled`** (set from **`RUN_KERNEL_PREEMPT_DEMO`** in **`main`**).
 - **`run_first(index)`:** Sets **`current`**, loads **`tasks[index].rsp`** into **RSP**, **`ret`** (noreturn asm).
-- **`yield_coop`:** Round-robin **`(current + 1) % len`**; **`switch_inner`** saves callee-saved regs, stores **RSP** in **`old_rsp`**, loads **RSP** from **`new_rsp`**, restores regs, **`ret`** into the other task.
+- **`yield_coop`:** With **interrupts disabled** (`without_interrupts`), round-robin **`(current + 1) % len`**; **`switch_inner`** saves callee-saved regs, swaps **RSP**, **`ret`** into the other task. **IF off** prevents IRQ0 from firing mid-switch.
+
+**`timer_tick_preempt`:** Called from **`timer_irq_handler`** with **`&mut InterruptStackFrame`**. If **`KERNEL_PREEMPT_SCHED_ACTIVE`** and **`preempt_enabled`**, every **4th** tick saves the current frame into **`tasks[current].saved_irq`**, advances **`current`**, and overwrites the handler’s stack frame (via **`InterruptStackFrame::as_mut`** + volatile write) from the next task’s **`saved_irq`** or a **fabricated** frame (**`kernel_code`/`kernel_data`** + **`task.rsp`** + **`task.entry`**) for first dispatch. Handler return performs **`iretq`** into the next task.
 
 **`SCHEDULER`:** **`SyncUnsafeCell<Option<Scheduler>>`** — single global; **`scheduler_mut`** unwraps after init.
 
@@ -373,17 +375,26 @@ cargo test -p abi
 
 # Phase 3: phase 2 + build user_lib for x86_64-unknown-none
 ./scripts/phase3-test.sh
+
+# Phase 4: same static checks as phase 3 (timer + preempt are guest-only)
+./scripts/phase4-test.sh
 ```
 
 ---
 
 ## 22. QEMU script and boot caveats
 
-**`run-qemu.sh`** runs:
+**Problem:** Many QEMU releases (e.g. **6.x**) **reject Multiboot2 loads of ELF64** for **`-kernel`**, so the firmware falls through to **“Booting from ROM”** and the guest never runs ([QEMU issue #243](https://gitlab.com/qemu-project/qemu/-/issues/243)).
 
-`qemu-system-x86_64 -display none -kernel <ELF> -serial stdio -no-reboot -no-shutdown`
+**Default fix in-tree:** **`scripts/run-qemu.sh`** builds **`target/os-boot.iso`** with **`grub2-mkrescue`** or **`grub-mkrescue`** (needs **xorriso**), using **[`boot/grub/grub.cfg`](../boot/grub/grub.cfg)** (`multiboot2 /boot/kernel`), then runs:
 
-Whether the guest actually executes this Multiboot2 ELF and reaches **`kernel_main`** depends on **QEMU version and machine type** (`-kernel` Multiboot2 support varies). The **phase-1 / phase-2 scripts** intentionally validate the **linked artifact** (section layout, header magic, **`kernel_image_end`**) so CI remains meaningful even when **serial output is empty** in some environments. If you need a guaranteed boot path, a **Multiboot2-aware loader** (GRUB, Limine) on an ISO is the portable fix.
+`qemu-system-x86_64 -display none -machine pc -cdrom target/os-boot.iso -boot order=d -serial stdio -no-reboot -no-shutdown`
+
+The ISO is rebuilt when the kernel ELF or **`grub.cfg`** is newer than **`os-boot.iso`**. **`./scripts/mk-boot-iso.sh`** only builds the image.
+
+**Overrides:** **`OS_QEMU_BOOT=kernel`** forces **`-kernel <ELF>`** (for QEMU versions that accept ELF64 Multiboot). **`QEMU=/path/to/qemu-system-x86_64`** selects the binary.
+
+**CI / headless hosts** without GRUB still pass **phase N** scripts on the **ELF** alone; guest serial may be empty if neither ISO nor a fixed QEMU is available.
 
 ---
 
@@ -404,7 +415,7 @@ Whether the guest actually executes this Multiboot2 ELF and reaches **`kernel_ma
        ├── GDT/TSS → selectors for user/iretq
        ├── IDT → exceptions, 0x20 timer, 0x80 syscall
        ├── PIC + PIT → IRQ0 → TIMER_TICKS
-       └── tasks ↔ ipc ↔ yield; Phase 3: two ring-3 peers → int 0x80 → raw frame handler + peer switch
+       └── tasks ↔ ipc ↔ yield; IRQ0 → TIMER_TICKS + ipc(IPC_PORT_TIMER) + optional preempt; Phase 3: ring-3 peers → int 0x80
 ```
 
 ---

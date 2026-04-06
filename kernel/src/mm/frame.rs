@@ -1,10 +1,15 @@
 //! Bitmap over physical 4KiB frames (first `FRAME_COUNT_MAX` frames).
-use multiboot2::{BootInformation, MemoryAreaType};
 use x86_64::structures::paging::{FrameAllocator, PageSize, PhysFrame, Size4KiB};
 use x86_64::PhysAddr;
 
 /// Enough bits for 512 MiB of RAM (131072 frames).
 const FRAME_BYTES: usize = 131072 / 8;
+
+/// First physical frame index we may allocate (avoid clobbering low conventional / boot).
+const MIN_ALLOC_PHYS: u64 = 16 * 1024 * 1024;
+
+/// Upper bound of RAM this bitmap can represent (512 MiB at 4 KiB frames).
+const BITMAP_RAM_END: u64 = (FRAME_BYTES * 8) as u64 * Size4KiB::SIZE;
 
 pub struct BitmapFrameAllocator {
     bitmap: [u8; FRAME_BYTES],
@@ -17,27 +22,34 @@ impl BitmapFrameAllocator {
         }
     }
 
-    /// Mark everything reserved, then free usable RAM from 16 MiB upward (kernel / boot below).
-    pub fn init_from_multiboot(&mut self, info: &BootInformation) {
+    /// Conservative bring-up: mark 16 MiB … end of bitmap range as free.
+    ///
+    /// We do not walk the Multiboot2 memory map here: `multiboot2` builds a `TagIter` over the
+    /// MBI payload that **asserts** 8-byte alignment; some GRUB builds place the structure on a
+    /// 4-byte boundary, which aborts before `panic_handler` runs. A fixed window matches typical
+    /// QEMU RAM and this bitmap’s capacity.
+    ///
+    /// **Stack:** this struct is ~16 KiB; the boot stack must be large enough (see `linker.ld`).
+    pub fn init_for_boot(&mut self) {
         self.bitmap.fill(0xFF);
-        let Some(tag) = info.memory_map_tag() else {
+        self.mark_range_free(MIN_ALLOC_PHYS, BITMAP_RAM_END);
+    }
+
+    fn mark_range_free(&mut self, start: u64, end: u64) {
+        if end <= start {
             return;
-        };
-        for area in tag.memory_areas() {
-            if area.typ() != MemoryAreaType::Available {
-                continue;
-            }
-            let mut addr = area.start_address();
-            let end = area.end_address();
-            while addr + Size4KiB::SIZE <= end {
-                if addr >= 16 * 1024 * 1024 {
-                    let fi = (addr / Size4KiB::SIZE) as usize;
-                    if fi < FRAME_BYTES * 8 {
-                        self.mark_free(fi);
-                    }
+        }
+        let p = Size4KiB::SIZE;
+        let mut addr = (start + p - 1) & !(p - 1);
+        let end = end & !(p - 1);
+        while addr + p <= end {
+            if addr >= MIN_ALLOC_PHYS {
+                let fi = (addr / p) as usize;
+                if fi < FRAME_BYTES * 8 {
+                    self.mark_free(fi);
                 }
-                addr += Size4KiB::SIZE;
             }
+            addr += p;
         }
     }
 

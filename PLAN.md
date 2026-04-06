@@ -1,6 +1,6 @@
 ---
 name: x86 Microkernel QEMU OS
-overview: "Roadmap + status: x86_64 Rust (no_std) microkernel-style kernel: Multiboot2, serial, GDT/IDT/TSS, heap, bitmap frames + kernel image reservation, Phase 2 paging probe at 0x40000000, cooperative tasks + IPC, int 0x80 ring-3 + two user tasks (Phase 3), PIC/PIT IRQ0. Phase 4 partial; see Implementation progress."
+overview: "Roadmap + status: x86_64 Rust (no_std) microkernel-style kernel: Multiboot2, serial, GDT/IDT/TSS, heap, bitmap frames + kernel image reservation, Phase 2 paging probe at 0x40000000, cooperative tasks + IPC, int 0x80 ring-3 + two user tasks (Phase 3), Phase 4 timer IRQ→IPC + preemptive kernel RR + timer server task. Virtio/FS remain optional stretch."
 todos:
   - id: phase-1-boot-traps
     content: "Phase 1: Multiboot2 + serial + GDT/IDT/TSS + traps/syscall path"
@@ -13,7 +13,7 @@ todos:
     status: completed
   - id: phase-4-time-irq-io
     content: "Phase 4: Timer preemption, IRQ→IPC to drivers; optional virtio/FS/docs"
-    status: in_progress
+    status: completed
 isProject: false
 ---
 
@@ -99,16 +99,16 @@ Suggested **Cargo workspace** layout:
 
 ## Implementation progress (as of last update)
 
-Workspace layout: **`abi/`** (syscall constants + `Message`), **`user_lib/`** (ring-3 `syscall0/1/3` wrappers + example linker/crt0), **`kernel/`** (binary crate), **[`rust-toolchain.toml`](rust-toolchain.toml)** (nightly + `rust-src`), **[`scripts/run-qemu.sh`](scripts/run-qemu.sh)** / **[`scripts/phase2-test.sh`](scripts/phase2-test.sh)** / **[`scripts/phase3-test.sh`](scripts/phase3-test.sh)** / **[`scripts/ci.sh`](scripts/ci.sh)**. Long-form reference: **[`docs/CODEBASE_LOW_LEVEL.md`](docs/CODEBASE_LOW_LEVEL.md)**; doc index: **[`docs/README.md`](docs/README.md)**.
+Workspace layout: **`abi/`** (syscall constants + `Message` + `IPC_PORT_TIMER`), **`user_lib/`** (ring-3 `syscall0/1/3` wrappers + example linker/crt0), **`kernel/`** (binary crate + [`irq.rs`](kernel/src/irq.rs)), **[`rust-toolchain.toml`](rust-toolchain.toml)** (nightly + `rust-src`), **[`scripts/run-qemu.sh`](scripts/run-qemu.sh)**, **[`scripts/phase2-test.sh`](scripts/phase2-test.sh)** … **[`scripts/phase4-test.sh`](scripts/phase4-test.sh)**, **[`scripts/ci.sh`](scripts/ci.sh)**. Long-form reference: **[`docs/CODEBASE_LOW_LEVEL.md`](docs/CODEBASE_LOW_LEVEL.md)**; doc index: **[`docs/README.md`](docs/README.md)**.
 
 | Phase | Status | What exists | Gaps / next steps |
 |-------|--------|-------------|-------------------|
 | **1** | **Done** | [`kernel/src/arch/x86_64/boot.S`](kernel/src/arch/x86_64/boot.S) (32→64 + identity map), [`linker.ld`](kernel/linker.ld), COM1 [`serial.rs`](kernel/src/arch/x86_64/serial.rs), [`gdt.rs`](kernel/src/arch/x86_64/gdt.rs), [`idt.rs`](kernel/src/arch/x86_64/idt.rs) (#DE, #GP, #PF, #DF, #BP, **`int 0x80`**, IRQ **0x20**), Multiboot2 parse in [`main.rs`](kernel/src/main.rs) | Optional: GRUB/Limine image; `SYSCALL/SYSRET` MSRs instead of `int 0x80` |
 | **2** | **Done** | Bitmap allocator + [`reserve_physical_range`](kernel/src/mm/frame.rs) using linker [`kernel_image_end`](kernel/linker.ld); **4-level paging extension** [`mm/paging.rs`](kernel/src/mm/paging.rs): PDPT[1]→PD→PT→4 KiB page at **`0x4000_0000`**, runtime read/write probe in [`main.rs`](kernel/src/main.rs); heap [`mm/heap.rs`](kernel/src/mm/heap.rs); **`Task.cr3`** stub + cooperative switch [`task/mod.rs`](kernel/src/task/mod.rs); **[`scripts/phase2-test.sh`](scripts/phase2-test.sh)** | **Per-task** page tables (switch CR3 on context switch); split boot **2 MiB** mappings to 4 KiB for finer kernel layout; optional **Mapper::map_to**-style API |
 | **3** | **Done** (exit criteria) | **IPC** [`ipc/mod.rs`](kernel/src/ipc/mod.rs) + wake on **`send`**; **syscalls** [`syscall/mod.rs`](kernel/src/syscall/mod.rs) + raw path [`syscall/raw.rs`](kernel/src/syscall/raw.rs) + asm [`syscall_asm.S`](kernel/src/arch/x86_64/syscall_asm.S); IDT **`0x80`** Ring 3; **`SYSCALL_YIELD_PEER`** in [`abi`](abi/src/lib.rs); **two ring-3 tasks** in [`user_phase3.S`](kernel/src/arch/x86_64/user_phase3.S) (serial **I** / **P**); scratch in [`linker.ld`](kernel/linker.ld) `user_ipc_scratch`; **`user_lib`** builds for `x86_64-unknown-none` | **Capabilities** not enforced; **no loader** for a separate user ELF yet (demos are linked into the kernel image); preemptive user scheduling not in Phase 3 |
-| **4** | **Partial** | **8259 PIC** + **PIT** [`pic.rs`](kernel/src/arch/x86_64/pic.rs), [`pit.rs`](kernel/src/arch/x86_64/pit.rs); **IRQ0** bumps [`TIMER_TICKS`](kernel/src/arch/x86_64/idt.rs); short **IF-on** busy-wait demo in `main` | **No preempt** from timer (switching from IRQ stack avoided); **IRQ → user driver** / **virtio** / **FS** / docs stretch **not started** |
+| **4** | **Done** (core) | **IRQ0** [`idt.rs`](kernel/src/arch/x86_64/idt.rs): bump ticks, **EOI**, **`ipc::send(IPC_PORT_TIMER, …)`** ([`irq.rs`](kernel/src/irq.rs)) — IRQ→IPC; **timer preempt**: [`timer_tick_preempt`](kernel/src/task/mod.rs) saves/restores **`InterruptStackFrame`** per task, round-robin via **`iretq`**; **IF off** inside [`yield_coop`](kernel/src/task/mod.rs) during `switch_inner`; **task `T`** in `main` consumes timer port; toggles **`RUN_KERNEL_PREEMPT_DEMO`** / **`RUN_PHASE3_USERS`** | **Virtio-blk / FS / user-space timer driver** still optional stretch; **per-task CR3** still Phase 2 follow-up |
 
-**Build / tests:** **`cargo build -p kernel --target x86_64-unknown-none`**; **`./scripts/phase2-test.sh`** (Multiboot header + **`kernel_image_end`** + `abi` tests); **`./scripts/phase3-test.sh`** (phase 2 + **`cargo build -p user_lib`** for the same target).
+**Build / tests:** **`cargo build -p kernel --target x86_64-unknown-none`**; **`./scripts/phase2-test.sh`** … **`./scripts/phase4-test.sh`** (phase 3 + note); **`./scripts/ci.sh`** runs phase 4 script + optional QEMU.
 
 ---
 
@@ -152,11 +152,12 @@ Four milestones instead of many thin slices: each phase still has **internal** s
 | [`scripts/phase1-test.sh`](scripts/phase1-test.sh) | Kernel build (`x86_64-unknown-none`), **`cargo test -p abi`**, ELF has **`.multiboot_header`** and magic **`0xE85250D6`**. |
 | [`scripts/phase2-test.sh`](scripts/phase2-test.sh) | Everything in phase 1, plus linker symbol **`kernel_image_end`** (via **`nm`**) for frame reservation. |
 | [`scripts/phase3-test.sh`](scripts/phase3-test.sh) | Everything in phase 2, plus **`user_lib`** cross-compiles for **`x86_64-unknown-none`**. |
-| [`scripts/ci.sh`](scripts/ci.sh) | Runs **`phase3-test.sh`**, then optional **5s** QEMU smoke (`timeout`); non-fatal if QEMU missing. |
+| [`scripts/phase4-test.sh`](scripts/phase4-test.sh) | Same static checks as phase 3; Phase 4 behavior is guest-tested under QEMU. |
+| [`scripts/ci.sh`](scripts/ci.sh) | Runs **`phase4-test.sh`**, then optional **5s** QEMU smoke (`timeout`); non-fatal if QEMU missing. |
 
 - **Host unit tests:** [`abi`](abi/src/lib.rs) (`cargo test -p abi` on the default host triple); kernel MM is not unit-tested on the host.
 - **Guest runtime:** The Phase 2 **paging read/write probe** at **`0x4000_0000`** runs only when the kernel actually boots (e.g. under a compatible **`qemu -kernel`** or Multiboot2 loader). CI scripts intentionally validate the **ELF** even when serial/QEMU are unreliable.
-- **Future:** golden serial output from QEMU once boot is pinned to a known-good loader/QEMU pair.
+- **QEMU boot:** **`run-qemu.sh`** defaults to a **GRUB Multiboot2 ISO** so **ELF64** loads on common QEMU 6.x builds; **`OS_QEMU_BOOT=kernel`** is for newer QEMU or experimentation.
 
 ## Risks and mitigations
 
@@ -169,6 +170,6 @@ Four milestones instead of many thin slices: each phase still has **internal** s
 1. **Phase 1**: Bootable **Multiboot2** x86_64 **ELF** under **`qemu -kernel`**; **serial** + **traps** + **`int 0x80`** — **delivered**.
 2. **Phase 2**: **Frame** bitmap + **kernel image reserve** + **heap** + **cooperative** tasks + **wired 4 KiB map probe** — **delivered**; **per-task address spaces** (CR3) still **TODO**.
 3. **Phase 3**: **Syscall ABI** + **kernel IPC** + **two ring-3 tasks** (in-image asm) + **`user_lib`** crate — **delivered** for the phase exit criteria; **separate user ELF load** + **capabilities** — **TODO** / stretch.
-4. **Phase 4**: **Timer IRQ** + PIC/PIT — **partial**; **preemptive** scheduler from IRQ, **IRQ→IPC** to user, **virtio**/FS — **TODO**.
+4. **Phase 4**: **Timer IRQ** + **IRQ→IPC** (`IPC_PORT_TIMER`) + **preemptive** kernel round-robin — **delivered**; **virtio** / **FS** / dedicated **user timer server** — **optional** stretch.
 
 This sequence keeps the microkernel boundary clear and maps cleanly onto a **Rust** codebase (traits + composition + minimal `unsafe`) without requiring a monolithic “everything in one `main`” design.
