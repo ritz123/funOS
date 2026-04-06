@@ -40,8 +40,10 @@ Recommended command ideas:
 
 - `uptime` (ticks to approximate seconds),
 - `about` (kernel version/features),
-- `ports` (list known IPC ports),
+- `cat /proc/version` style command in userspace shell path,
 - `help -v` (verbose command docs).
+
+Implementation note: current default boot path enters the BusyBox-compatible userspace shell prompt (`busybox sh>`). You can still exercise legacy kernel shell code paths if you temporarily toggle boot constants in `kernel/src/main.rs`.
 
 Deliverable: working command + short design note.
 

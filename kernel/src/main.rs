@@ -98,8 +98,9 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, _multiboot_info: u32) -> ! {
     arch::x86_64::gdt::init();
     unsafe {
         arch::x86_64::idt::init();
+        syscall::init_syscall_instruction_path();
     }
-    serial_println!("cpu: GDT + IDT loaded");
+    serial_println!("cpu: GDT + IDT loaded + syscall/sysret path");
 
     /* Timer / PIC: show IRQs before cooperative multitasking. */
     unsafe {

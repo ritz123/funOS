@@ -43,22 +43,31 @@ Then `long_mode_start`:
 5. Initialize GDT/TSS and IDT.
 6. Initialize PIC/PIT for timer IRQ0.
 7. Measure timer tick delta as sanity check.
-8. Enable interactive shell mode (`RUN_INTERACTIVE_SHELL`), then run shell loop.
+8. Initialize bootstrap FD/process state and mount initramfs overrides (if present as Multiboot module).
+9. Run Linux-compat syscall selftest.
+10. Enter BusyBox-compatible userspace shell mode (default), or optional legacy shell/demo paths.
 
-With current defaults, shell mode runs before scheduler demo startup.
+With current defaults, BusyBox-compatible userspace shell mode runs before scheduler demo startup.
 
-## 4) Shell takeover
+## 4) BusyBox-compatible shell takeover
 
-`kernel/src/shell.rs::run()` becomes the long-lived foreground control loop:
+`kernel/src/main.rs::busybox_compat_shell()` performs the userspace handoff:
 
-- clears VGA text screen and prints a greeting,
-- prints shell prompt on serial (`os> `),
-- reads serial bytes non-blockingly,
-- parses and dispatches commands (`help`, `echo`, `ticks`, `clear`, `halt`, `reboot`).
+- enables the Linux-compat syscall path,
+- jumps to ring-3 userspace shell entry,
+- exposes an interactive prompt: `busybox sh>`.
+
+The shell path currently supports a compact built-in command set for teaching and smoke tests:
+
+- `help`
+- `ls`
+- `ps`
+- `echo`
+- `motd`
 
 So the final "you can talk to the system" state is:
 
-- serial prompt active,
+- serial prompt active (`busybox sh>`),
 - PIT ticks still incrementing in background,
 - interrupt subsystem live,
 - kernel loop waiting for your commands.
@@ -67,7 +76,8 @@ So the final "you can talk to the system" state is:
 
 ```text
 Firmware -> Bootloader -> _start (32-bit) -> long_mode_start (64-bit)
-       -> kernel_main -> arch/mm/irq init -> shell::run -> user commands
+       -> kernel_main -> arch/mm/irq/initramfs/linux-compat init
+       -> busybox_compat_shell -> ring-3 prompt -> user commands
 ```
 
 ## 6) Why this flow is educationally strong

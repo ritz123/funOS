@@ -211,9 +211,21 @@ unsafe fn linux_read(fd: u64, buf: u64, count: u64) -> u64 {
             while n < max {
                 match serial::try_read_byte() {
                     Some(b) => {
-                        p.add(n).write(b);
+                        if b == 8 || b == 127 {
+                            if n > 0 {
+                                n -= 1;
+                                // Erase one character on the terminal.
+                                serial::print(format_args!("\x08 \x08"));
+                            }
+                            continue;
+                        }
+                        // Treat CR as newline so interactive shells work across terminals.
+                        let out = if b == b'\r' { b'\n' } else { b };
+                        p.add(n).write(out);
                         n += 1;
-                        if b == b'\n' {
+                        // Canonical tty-style echo for interactive shell input.
+                        serial::print(format_args!("{}", out as char));
+                        if out == b'\n' {
                             break;
                         }
                     }

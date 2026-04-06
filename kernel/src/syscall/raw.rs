@@ -15,10 +15,12 @@ use crate::ipc;
 use crate::syscall;
 
 global_asm!(include_str!("../arch/x86_64/syscall_asm.S"), options(att_syntax));
+global_asm!(include_str!("../arch/x86_64/syscall64_asm.S"), options(att_syntax));
 global_asm!(include_str!("../arch/x86_64/user_phase3.S"), options(att_syntax));
 
 extern "C" {
     pub fn syscall_80_entry();
+    pub fn syscall_linux_entry();
     fn user_phase3_init();
     fn user_phase3_ping();
 }
@@ -50,6 +52,21 @@ pub struct SyscallFullFrame {
     pub rflags: u64,
     pub user_rsp: u64,
     pub user_ss: u64,
+}
+
+/// Layout must match push order in `syscall64_asm.S`.
+#[repr(C)]
+pub struct SyscallFastFrame {
+    pub rax: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub r10: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub rcx: u64,
+    pub r11: u64,
+    pub user_rsp: u64,
 }
 
 struct RecvWait {
@@ -209,6 +226,20 @@ pub extern "C" fn handle_syscall_from_asm(frame_ptr: *mut SyscallFullFrame) {
             serial::print(format_args!("[syscall] unknown {}\n", nr));
             f.rax = u64::MAX;
         }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn handle_linux_syscall_from_syscall(frame_ptr: *mut SyscallFastFrame) {
+    let f = unsafe { &mut *frame_ptr };
+    syscall::set_user_syscall_context(true);
+    unsafe {
+        f.rax = syscall::linux_x86_64::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    }
+    syscall::set_user_syscall_context(false);
+    if let Some(next) = crate::proc::exec::take_exec_transition() {
+        f.rcx = next.rip;
+        f.user_rsp = next.user_rsp;
     }
 }
 

@@ -46,4 +46,6 @@ This book has two goals:
 
 Students often ask: "Can we run BusyBox?"
 
-Not yet. BusyBox expects Linux userspace conventions and richer process/FS support. FunOS currently demonstrates kernel-side shell interaction and core mechanisms. That is the right pedagogical step before full userspace ecosystems.
+Current answer: **we can boot into a BusyBox-compatible shell path** (`busybox sh>`) with Linux-compat syscall scaffolding, initramfs-backed `/bin/busybox` and `/etc/motd`, and interactive command handling.
+
+However, **full parity with unmodified upstream BusyBox is still a stretch goal**. Some Linux semantics remain intentionally simplified for teaching and incremental bring-up (for example deeper process/signal/tty/session behavior).

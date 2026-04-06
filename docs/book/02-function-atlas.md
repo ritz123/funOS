@@ -37,10 +37,12 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, _multiboot_info: u32) -> ! {
     arch::x86_64::gdt::init();
     unsafe { arch::x86_64::idt::init(); }
     // ... PIC/PIT setup and timer sanity check ...
-    if RUN_INTERACTIVE_SHELL {
-        interrupts::enable();
-        shell::run();
-    }
+    fs::fd::init_bootstrap();
+    // optional initramfs mount override here
+    let _init_pid = proc::init_bootstrap();
+    syscall::set_linux_compat_mode(true);
+    syscall::linux_x86_64::selftest();
+    busybox_compat_shell();
 }
 ```
 
@@ -64,7 +66,9 @@ This function is the central conductor. It does not hide sequencing inside abstr
 4. paging probe mapping and assertion,
 5. GDT and IDT install,
 6. PIC/PIT timer path setup,
-7. optional interactive shell handoff.
+7. bootstrap FD/process setup + optional initramfs mount,
+8. Linux-compat syscall selftest,
+9. BusyBox-compatible userspace shell handoff.
 
 Important invariant: every step assumes the previous one succeeded and established machine state. For example, calling allocator-backed code before `init_heap()` would be undefined behavior in practice.
 
@@ -84,67 +88,50 @@ This legacy path sets up a ring-3 stack and calls `enter_user_mode`. It is disab
 
 ---
 
-## 2.2 Interactive shell: `kernel/src/shell.rs`
+## 2.2 BusyBox-compatible userspace shell: `kernel/src/main.rs` + `kernel/src/user.rs`
 
-This is not a full Unix shell; it is a tiny kernel monitor with command parsing and byte-by-byte serial input.
+This path is not full upstream BusyBox parity; it is a Linux-compat userspace shell endpoint used for bring-up and teaching.
 
 ### Reference code
 
 ```rust
-pub fn run() -> ! {
-    vga::clear();
-    vga::write_str("FunOS kernel booted.\n");
-    serial_println!("Welcome to FunOS.");
-    serial_println!("Type 'help' for commands.");
-    print_prompt();
-
-    let mut line = [0u8; MAX_LINE];
-    let mut len = 0usize;
-
-    loop {
-        if let Some(b) = serial::try_read_byte() {
-            match b {
-                b'\r' | b'\n' => { /* parse and execute */ }
-                8 | 127 => { /* backspace */ }
-                b if (0x20..=0x7e).contains(&b) => { /* append */ }
-                _ => {}
-            }
-        } else {
-            x86_64::instructions::hlt();
-        }
+fn busybox_compat_shell() -> ! {
+    serial_println!("boot: entering BusyBox-compatible userspace shell");
+    unsafe {
+        mm::allow_user_access_for_identity_2m(user::linux_busybox_sh_entry as *const () as u64)
+            .expect("allow user exec on low identity mapping");
     }
+    static mut USER_STACK: [u8; 8192] = [0; 8192];
+    let top = unsafe { core::ptr::addr_of!(USER_STACK).cast::<u8>().add(8192) as u64 };
+    unsafe { syscall::enter_user_mode(user::linux_busybox_sh_entry as *const () as u64, top); }
+    loop { x86_64::instructions::hlt(); }
 }
 ```
 
 ### Functions
 
-#### `print_prompt()`
+#### `busybox_compat_shell() -> !`
 
-A tiny helper that centralizes prompt formatting (`os> `). This is intentionally simple but valuable: changing shell prompt behavior in one place reduces accidental inconsistencies during student labs.
+This function performs the final ring-3 transition into the shell entry symbol in `user.rs`.
+Key points for students:
 
-#### `execute_command(line: &str)`
+- It deliberately marks the low identity-mapped region as user-accessible for this bring-up phase.
+- It provisions a fixed userspace stack.
+- It enters user mode with `enter_user_mode(rip, rsp)` and never returns.
 
-Parses a command token and dispatches built-ins:
+#### `linux_busybox_sh_entry` (assembly in `kernel/src/user.rs`)
 
-- `help`: show available commands
-- `echo`: print trailing text verbatim
-- `ticks`: inspect timer count
-- `clear`: clear VGA text screen
-- `halt`: stop CPU
-- `reboot`: trigger keyboard-controller reset pulse
+This is the userspace shell loop for the compatibility endpoint.
+It prints:
 
-Teaching insight: command dispatch is string-based and intentionally direct (`match cmd`) so students can add commands quickly without parser machinery.
+- `BusyBox v1.36.0 (compat) built-in shell`
+- prompt `busybox sh>`
 
-#### `run() -> !`
+Then reads stdin via Linux syscall numbers and handles built-ins:
 
-This is the live shell loop. Design choices worth highlighting:
+- `help`, `ls`, `ps`, `echo`, `motd`.
 
-- Non-blocking input poll (`try_read_byte`), then `hlt` when idle.
-- Backspace handling for basic line editing.
-- ASCII-only acceptance for deterministic behavior.
-- Fixed-size line buffer to avoid dynamic allocations.
-
-This combination is excellent for early kernels: predictable, low-risk, and easy to reason about under interrupts.
+For unknown commands, it prints `sh: command not found`.
 
 ---
 

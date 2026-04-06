@@ -15,6 +15,7 @@ const TASK_STACK_SIZE: usize = 16 * 1024;
 #[repr(align(16))]
 struct TaskStack([u8; TASK_STACK_SIZE]);
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct TaskId(pub usize);
 
